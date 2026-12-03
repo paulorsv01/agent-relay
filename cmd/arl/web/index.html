@@ -129,7 +129,7 @@ function account(a, toolName) {
   const limit = a.at_limit ? `<span class="chip bad">at limit${a.free_at ? " until " + when(a.free_at) : ""}</span>` : "";
   const age = a.fetched_at ? `read ${dur(new Date() - new Date(a.fetched_at))} ago${a.reading_from ? " on " + esc(a.reading_from) : ""}` : "no reading yet";
   const wins = { five_hour: "Session", seven_day: "Weekly" };
-  const rows = a.limits.filter((l) => wins[l.key]).map((l) => windowRow(wins[l.key], l)).join("");
+  const rows = a.limits.filter((l) => wins[l.key] || l.label).map((l) => windowRow(wins[l.key] || l.label, l)).join("");
   return `<div class="acct"><div class="acct-head"><span class="name">${esc(a.name)}</span>
     <span class="muted">${esc(a.plan)}</span>${active}${limit}<span class="muted">${age}</span></div>${rows}${days(toolName, a.name)}</div>`;
 }

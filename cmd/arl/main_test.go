@@ -357,6 +357,10 @@ func TestParseUsage(t *testing.T) {
 	if err != nil || len(cl) != 2 || cl[0].Used != 0.02 || cl[1].Key != "seven_day" || cl[1].ResetsAt.Day() != 3 {
 		t.Fatalf("claude: %+v %v", cl, err)
 	}
+	fable, err := parseClaudeUsage([]byte(`{"five_hour":{"utilization":13.0},"seven_day":{"utilization":9.0},"limits":[{"kind":"session","percent":13,"scope":null},{"kind":"weekly_scoped","group":"weekly","percent":4,"percent_precise":3.7,"resets_at":"2026-12-10T03:59:59.630774+00:00","scope":{"model":{"id":null,"display_name":"Fable"},"surface":null}}]}`))
+	if err != nil || len(fable) != 3 || fable[2].Key != "seven_day_fable" || fable[2].Label != "Fable" || math.Abs(fable[2].Used-0.037) > 1e-9 || fable[2].ResetsAt.Day() != 10 {
+		t.Fatalf("claude scoped: %+v %v", fable, err)
+	}
 	cx, err := parseCodexUsage([]byte(`{"rate_limit":{"primary_window":{"used_percent":51,"limit_window_seconds":604800,"reset_at":1793794074},"secondary_window":null}}`))
 	if err != nil || len(cx) != 1 || cx[0].Key != "seven_day" || cx[0].Used != 0.51 {
 		t.Fatalf("codex: %+v %v", cx, err)

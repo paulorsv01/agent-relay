@@ -42,7 +42,8 @@ const (
 
 // limitRec is one usage window. Used is the fraction consumed (0..1).
 type limitRec struct {
-	Key           string     `json:"key"` // five_hour | seven_day
+	Key           string     `json:"key"`             // five_hour | seven_day | seven_day_<model>
+	Label         string     `json:"label,omitempty"` // a model-scoped window's model, e.g. "Fable"
 	Used          float64    `json:"used"`
 	ResetsAt      *time.Time `json:"resets_at,omitempty"`
 	WindowSeconds float64    `json:"window_seconds"`
@@ -54,6 +55,9 @@ type usageRec struct {
 	FetchedAt time.Time  `json:"fetched_at"`
 	Source    string     `json:"source"` // live | statusline
 	Limits    []limitRec `json:"limits"`
+	// LiveAt is the last live reading. The statusline keeps FetchedAt fresh with only the 5h and
+	// weekly windows and carries this over, so a model's own week is still read live when stale.
+	LiveAt *time.Time `json:"live_at,omitempty"`
 }
 
 func (a *app) cachePath(t *tool, name string) string {
@@ -81,9 +85,13 @@ func (a *app) writeCache(t *tool, name string, r *usageRec) {
 func effective(in []limitRec, now time.Time) []limitRec {
 	out := make([]limitRec, 0, len(in))
 	for _, l := range in {
+		// A hub or cache from before labels has only the key: seven_day_fable is "Fable".
+		if name, ok := strings.CutPrefix(l.Key, "seven_day_"); ok && l.Label == "" && name != "" {
+			l.Label = strings.ToUpper(name[:1]) + strings.ReplaceAll(name[1:], "_", " ")
+		}
 		if l.ResetsAt != nil && !l.ResetsAt.After(now) {
 			l.Used = 0
-			if l.Key == "seven_day" && l.WindowSeconds > 0 {
+			if strings.HasPrefix(l.Key, "seven_day") && l.WindowSeconds > 0 {
 				r := *l.ResetsAt
 				for !r.After(now) {
 					r = r.Add(time.Duration(l.WindowSeconds) * time.Second)
@@ -115,6 +123,18 @@ func (v *accountView) limit(key string) *limitRec {
 		}
 	}
 	return nil
+}
+
+// windows are the account's windows to show, with their names: the session and the week, then
+// each model's own week (Fable's, on plans that cap it apart).
+func (v *accountView) windows() [][2]string {
+	out := [][2]string{{"five_hour", "Session"}, {"seven_day", "Weekly"}}
+	for _, l := range v.limits {
+		if strings.HasPrefix(l.Key, "seven_day_") && l.Label != "" {
+			out = append(out, [2]string{l.Key, l.Label})
+		}
+	}
+	return out
 }
 
 func (v *accountView) available(now time.Time) bool {
@@ -205,7 +225,8 @@ func (a *app) usageViewsMode(st *toolState, mode int) []*accountView {
 	var views []*accountView
 	for _, m := range st.accounts {
 		v := &accountView{meta: m, active: st.active != nil && st.active.Name == m.Name, rec: a.readCache(st.tool, m.Name)}
-		stale := v.rec == nil || now.Sub(v.rec.FetchedAt) > maxAge(st.tool)
+		stale := v.rec == nil || now.Sub(v.rec.FetchedAt) > maxAge(st.tool) ||
+			(st.tool == claudeTool && (v.rec.LiveAt == nil || now.Sub(*v.rec.LiveAt) > maxAge(st.tool)))
 		if v.active && mode != cachedOnly && (mode == refreshNow || stale) && !a.backoffUntil(st.tool).After(now) {
 			rec, err := a.fetchLive(st.tool)
 			var rl *rateLimited
@@ -278,12 +299,13 @@ func (a *app) fetchLive(t *tool) (*usageRec, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &usageRec{FetchedAt: a.now().UTC(), Source: "live", Limits: limits}, nil
+	now := a.now().UTC()
+	return &usageRec{FetchedAt: now, Source: "live", Limits: limits, LiveAt: &now}, nil
 }
 
 func parseClaudeUsage(body []byte) ([]limitRec, error) {
-	// Other keys (model-scoped windows, a "limits" array) have other shapes; only the
-	// two account-wide windows are decoded.
+	// The two account-wide windows have their own keys. A model's own week (Fable's) is only
+	// in the "limits" array, as a weekly_scoped entry naming the model.
 	var doc map[string]json.RawMessage
 	if err := json.Unmarshal(body, &doc); err != nil {
 		return nil, fmt.Errorf("unexpected usage response: %v", err)
@@ -306,7 +328,51 @@ func parseClaudeUsage(body []byte) ([]limitRec, error) {
 		}
 		out = append(out, l)
 	}
+	var scoped []struct {
+		Kind           string   `json:"kind"`
+		Percent        *float64 `json:"percent"`
+		PercentPrecise *float64 `json:"percent_precise"`
+		ResetsAt       *string  `json:"resets_at"`
+		Scope          *struct {
+			Model *struct {
+				DisplayName string `json:"display_name"`
+			} `json:"model"`
+		} `json:"scope"`
+	}
+	if raw := doc["limits"]; len(raw) > 0 && json.Unmarshal(raw, &scoped) == nil {
+		for _, s := range scoped {
+			if s.Kind != "weekly_scoped" || s.Scope == nil || s.Scope.Model == nil || s.Scope.Model.DisplayName == "" {
+				continue
+			}
+			pct := s.PercentPrecise
+			if pct == nil {
+				pct = s.Percent
+			}
+			if pct == nil {
+				continue
+			}
+			name := s.Scope.Model.DisplayName
+			l := limitRec{Key: "seven_day_" + slug(name), Label: name, Used: clamp01(*pct / 100), WindowSeconds: 7 * 86400}
+			if r, ok := parseISO(s.ResetsAt); ok {
+				l.ResetsAt = &r
+			}
+			out = append(out, l)
+		}
+	}
 	return out, nil
+}
+
+// slug is a name as a key part: lower case, letters and digits, the rest as "_".
+func slug(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(s) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+		} else if b.Len() > 0 && !strings.HasSuffix(b.String(), "_") {
+			b.WriteByte('_')
+		}
+	}
+	return strings.TrimSuffix(b.String(), "_")
 }
 
 func parseCodexUsage(body []byte) ([]limitRec, error) {
@@ -623,7 +689,7 @@ func accountLines(v *accountView, emails bool, s style, now time.Time) []string 
 		head = append(head, s.dim("as of "+fmtDur(now.Sub(v.rec.FetchedAt))+" ago"))
 	}
 	lines := []string{strings.Join(head, "  ")}
-	for _, kn := range [][2]string{{"five_hour", "Session"}, {"seven_day", "Weekly"}} {
+	for _, kn := range v.windows() {
 		l := v.limit(kn[0])
 		if l == nil {
 			continue

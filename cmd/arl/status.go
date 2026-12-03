@@ -241,7 +241,7 @@ func (a *app) omarchyRecord(t *tool, st *toolState, views []*accountView, fc for
 		if v.err != "" {
 			errs = append(errs, v.meta.Name+": "+v.err)
 		}
-		for _, kn := range [][2]string{{"five_hour", "Session"}, {"seven_day", "Weekly"}} {
+		for _, kn := range v.windows() {
 			l := v.limit(kn[0])
 			if l == nil {
 				continue
@@ -250,7 +250,11 @@ func (a *app) omarchyRecord(t *tool, st *toolState, views []*accountView, fc for
 			// account name first, with a short window name so it fits the row.
 			title := kn[1]
 			if len(views) > 1 {
-				title = v.meta.Name + " " + map[string]string{"Session": "5h", "Weekly": "week"}[kn[1]]
+				short := map[string]string{"Session": "5h", "Weekly": "week"}[kn[1]]
+				if short == "" {
+					short = strings.ToLower(kn[1])
+				}
+				title = v.meta.Name + " " + short
 				if v.active {
 					title = "• " + title
 				}
